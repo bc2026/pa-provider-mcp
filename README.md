@@ -2,8 +2,9 @@
 
 An [MCP](https://modelcontextprotocol.io) server that searches the
 [Pennsylvania DHS Medical Assistance provider directory](https://provider.directory.dhs.pa.gov/ProviderSearch.aspx),
-so Claude and other MCP clients can find physicians enrolled in PA Medicaid by specialty and location.
-Psychiatry is the default specialty.
+and Philadelphia's behavioral health plan, [Community Behavioral Health (CBH)](https://cbhphilly.org/members/provider-directory/),
+so Claude and other MCP clients can find PA Medicaid providers by specialty and location, and for
+Philadelphia, in-network behavioral health providers taking new patients. Psychiatry is the default specialty.
 
 ## What it can and can't tell you
 
@@ -15,8 +16,10 @@ Psychiatry is the default specialty.
   managed by a county behavioral health plan (BH-MCO), not by your physical health plan. Every
   Pennsylvania result has a `bh_mco` field naming the plan for that county; ask that plan whether a
   provider is in network.
-- **BH-MCO portals aren't searched:** for example, CBH's member portal sits behind bot protection, so
-  this server tells you which plan to ask rather than querying it.
+- **Philadelphia's plan is searched directly:** the `cbh_*` tools query the public
+  [CBH provider directory](https://cbhphilly.org/members/provider-directory/), whose providers are all
+  in-network for Philadelphia Medicaid behavioral health. It also shows who is accepting new patients
+  and who offers telehealth. Other counties' BH-MCO directories aren't covered yet.
 
 ## Tools
 
@@ -24,6 +27,8 @@ Psychiatry is the default specialty.
 | --- | --- |
 | `search_providers` | Search by `specialty` (default `Psychiatry`) plus a location (`zip_code`, `city` or `county`), or by provider name (`last_name`, `first_name`, `name_match`: exact / contains / phonetic). Follows result pages up to `max_results` (default 100). Returns the total match count and the rows. |
 | `behavioral_health_plan` | Which HealthChoices behavioral health plan (CBH, CCBHO, Magellan, PerformCare or Carelon) covers a county. |
+| `cbh_search_providers` | Search CBH's network (Philadelphia). Filters: `specialty` (default `Psychiatry`), `facility_type` (e.g. `Mental Health Outpatient Clinics (MHOP)`, where most psychiatry happens: pass `specialty=""`), `accepting_new_patients`, `telehealth`, `serves` (Adults or Children/Adolescents), `language`, `zip_codes` (comma-separated), `keyword`. Returns address, services, languages, accessibility, and (with `include_contact`) phone and website. A few CBH records have no ZIP or a wrong one, so a ZIP filter can miss them. |
+| `cbh_filter_options` | The values those filters accept. |
 | `list_options` | Lists the specialties, counties and states the directory accepts. |
 
 Searches match the exact ZIP code only, so search neighbouring ZIPs or the whole county for wider coverage.

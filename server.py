@@ -10,6 +10,10 @@ enrolled with MA, not that they are in a given HealthChoices plan's network or t
 """
 from __future__ import annotations
 
+import html
+import re
+from concurrent.futures import ThreadPoolExecutor
+
 import httpx
 from bs4 import BeautifulSoup
 from mcp.server.fastmcp import FastMCP
@@ -40,6 +44,19 @@ _BH_MCO_COUNTIES = {
         "Venango"),
 }
 BH_MCO = {c.strip().lower(): plan for plan, cs in _BH_MCO_COUNTIES.items() for c in cs.split(",")}
+
+# Community Behavioral Health (CBH), Philadelphia's BH-MCO: its public provider directory
+# (https://cbhphilly.org/members/provider-directory/) is WordPress, with providers in the REST API.
+CBH_API = "https://cbhphilly.org/wp-json/wp/v2/"
+CBH_MEMBER_SERVICES = "1-888-545-2600"
+CBH_TAXONOMIES = {   # REST filter name -> label in results
+    "speciality": "specialties", "facility-type": "facility_types", "provider-type": "provider_types",
+    "population-served": "serves", "languages-spoken": "languages", "service-type": "service_types",
+    "clinical-area-of-expertise": "clinical_areas", "availability-option": "availability",
+    "telehealth-option": "telehealth", "accessibility-option": "accessibility",
+    "provider-gender": "gender", "race-ethnicity": "race_ethnicity",
+}
+_cbh_terms: dict[str, dict[int, str]] = {}
 
 mcp = FastMCP("pa-provider-directory")
 
@@ -110,6 +127,132 @@ def behavioral_health_plan(county: str) -> dict:
     if not plan:
         raise ValueError(f"Unknown Pennsylvania county {county!r}.")
     return {"county": county.strip().removesuffix(" County").title(), "bh_mco": plan}
+
+
+def _http() -> httpx.Client:
+    return httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (pa-provider-mcp)"})
+
+
+def _cbh_terms_for(c: httpx.Client, tax: str) -> dict[int, str]:
+    if tax not in _cbh_terms:
+        terms, page = {}, 1
+        while True:
+            r = c.get(CBH_API + tax, params={"per_page": 100, "page": page, "_fields": "id,name"})
+            r.raise_for_status()
+            terms.update({t["id"]: html.unescape(t["name"]) for t in r.json()})
+            if page >= int(r.headers.get("X-WP-TotalPages", 1)):
+                break
+            page += 1
+        _cbh_terms[tax] = terms
+    return _cbh_terms[tax]
+
+
+def _cbh_term_id(c: httpx.Client, tax: str, wanted: str) -> int:
+    terms = _cbh_terms_for(c, tax)
+    w = wanted.strip().lower()
+    exact = [i for i, n in terms.items() if n.lower() == w]
+    hits = exact or [i for i, n in terms.items() if w in n.lower()]
+    if len(hits) != 1:
+        raise ValueError(f"{'Ambiguous' if hits else 'Unknown'} {tax} {wanted!r}. Choices: {', '.join(terms.values())}")
+    return hits[0]
+
+
+def _cbh_contact(c: httpx.Client, url: str) -> dict[str, str]:
+    """Phone and website from a provider's page (the REST API doesn't carry them)."""
+    try:
+        page = c.get(url).text
+    except httpx.HTTPError:
+        return {}
+    out = {}
+    body = page[page.find("View Map in Google"):]
+    m = re.search(r"\(?\b(\d{3})\)?[-. ]?(\d{3})-(\d{4})\b", re.sub(r"<[^>]+>", " ", body[:3000]))
+    if m:
+        out["phone"] = "-".join(m.groups())
+    m = re.search(r'<a href="([^"]+)"[^>]*>\s*Visit Website', body)
+    if m:
+        out["website"] = html.unescape(m.group(1))
+    return out
+
+
+@mcp.tool()
+def cbh_search_providers(
+    specialty: str = "Psychiatry",
+    facility_type: str = "",
+    accepting_new_patients: bool | None = None,
+    telehealth: bool | None = None,
+    serves: str = "",
+    language: str = "",
+    zip_codes: str = "",
+    keyword: str = "",
+    include_contact: bool = True,
+    max_results: int = 25,
+) -> dict:
+    """Search Community Behavioral Health (CBH), Philadelphia Medicaid's behavioral health plan.
+
+    Every result is in CBH's network, so for a Philadelphia Medicaid member it takes their coverage for
+    mental health and substance use care. Filters (all optional, combined with AND): specialty (e.g.
+    Psychiatry, Licensed Clinical Social Workers (LCSW)); facility_type (e.g. "Mental Health Outpatient
+    Clinics (MHOP)", where most psychiatry is delivered; pass specialty="" with it); accepting_new_patients;
+    telehealth; serves ("Adults" or "Children/Adolescents"); language; zip_codes (comma-separated, matched
+    against the address); keyword (free text). Call cbh_filter_options for all values. include_contact
+    fetches each result's page for phone and website (one request per result).
+    """
+    max_results = max(1, min(max_results, 100))
+    with _http() as c:
+        params: dict[str, object] = {"per_page": 100, "_fields": "id,title,link,content," + ",".join(CBH_TAXONOMIES)}
+        for tax, value in (("speciality", specialty), ("facility-type", facility_type),
+                           ("population-served", serves), ("languages-spoken", language)):
+            if value:
+                params[tax] = _cbh_term_id(c, tax, value)
+        for tax, label, flag in (("availability-option", "Accepting New Patients", accepting_new_patients),
+                                 ("telehealth-option", "Telehealth Available", telehealth)):
+            if flag is not None:
+                params[tax if flag else tax + "_exclude"] = _cbh_term_id(c, tax, label)
+        if keyword:
+            params["search"] = keyword
+        zips = {z.strip()[:5] for z in zip_codes.split(",") if z.strip()}
+        rows, page = [], 1
+        while True:
+            r = c.get(CBH_API + "provider", params={**params, "page": page})
+            r.raise_for_status()
+            for p in r.json():
+                addr = html.unescape(re.sub(r"<[^>]+>", " ", p["content"]["rendered"])).split()
+                addr = " ".join(addr)
+                z = re.search(r"\b(\d{5})(?:-\d{4})?\s*$", addr)
+                if zips and not (z and z.group(1) in zips):
+                    continue
+                row = {"name": html.unescape(p["title"]["rendered"]), "address": addr, "link": p["link"]}
+                for tax, label in CBH_TAXONOMIES.items():
+                    names = [_cbh_terms_for(c, tax).get(i, str(i)) for i in p.get(tax, [])]
+                    if tax == "availability-option":
+                        row["accepting_new_patients"] = "Accepting New Patients" in names
+                    elif tax == "telehealth-option":
+                        row["telehealth"] = bool(names)
+                    elif tax == "accessibility-option":
+                        row["wheelchair_accessible"] = bool(names)
+                    elif names:
+                        row[label] = names
+                rows.append(row)
+            if page >= int(r.headers.get("X-WP-TotalPages", 1)):
+                break
+            page += 1
+        total, rows = len(rows), rows[:max_results]
+        if include_contact and rows:
+            with ThreadPoolExecutor(6) as ex:
+                for row, contact in zip(rows, ex.map(lambda x: _cbh_contact(c, x["link"]), rows)):
+                    row.update(contact)
+    return {"total": total, "returned": len(rows), "results": rows,
+            "note": f"All results are in CBH's network. Directory data can lag: confirm with the provider, "
+                    f"or CBH Member Services at {CBH_MEMBER_SERVICES} (24/7)."}
+
+
+@mcp.tool()
+def cbh_filter_options() -> dict:
+    """Values accepted by cbh_search_providers filters (specialties, facility types, languages and more)."""
+    with _http() as c:
+        return {CBH_TAXONOMIES[t]: list(_cbh_terms_for(c, t).values()) for t in
+                ("speciality", "facility-type", "population-served", "languages-spoken", "provider-type",
+                 "service-type", "clinical-area-of-expertise")}
 
 
 @mcp.tool()
