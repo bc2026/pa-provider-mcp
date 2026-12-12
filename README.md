@@ -26,14 +26,42 @@ Searches match the exact ZIP code only, so search neighbouring ZIPs or the whole
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/); it installs the Python dependencies on first run.
+Needs [uv](https://docs.astral.sh/uv/). No clone needed: `uvx` fetches and runs it straight from GitHub.
+
+**Claude Code**
 
 ```sh
-git clone https://github.com/bc2026/pa-provider-mcp
-claude mcp add --scope user pa-provider-directory -- uv run --quiet --script /path/to/pa-provider-mcp/server.py
+claude mcp add --scope user pa-provider-directory -- uvx --from git+https://github.com/bc2026/pa-provider-mcp pa-provider-mcp
 ```
 
-Other MCP clients: run `uv run --quiet --script server.py` as a stdio server.
+**Claude Desktop, Cursor and other clients** (`mcpServers` JSON config)
+
+```json
+{
+  "mcpServers": {
+    "pa-provider-directory": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/bc2026/pa-provider-mcp", "pa-provider-mcp"]
+    }
+  }
+}
+```
+
+## Host it as a remote server
+
+`--transport http` serves [Streamable HTTP](https://modelcontextprotocol.io/specification/basic/transports) at `/mcp`,
+stateless, so it runs behind any load balancer:
+
+```sh
+uvx --from git+https://github.com/bc2026/pa-provider-mcp pa-provider-mcp --transport http --host 0.0.0.0 --port 8000
+# or
+docker build -t pa-provider-mcp . && docker run -p 8000:8000 pa-provider-mcp
+```
+
+Then connect with `claude mcp add --transport http pa-provider-directory https://your-host/mcp`, or add it
+as a custom connector in Claude. The container reads `PORT` from the environment, as most hosting platforms
+set it. It has no authentication, which suits this public data, but put rate limiting in front of it if you
+expose it widely: every search makes 2 or more requests to the DHS site, and `max_results` is capped at 500.
 
 ## Notes
 

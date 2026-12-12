@@ -21,6 +21,8 @@ NOTE = ("Listed = enrolled in PA Medical Assistance (Medicaid). The directory ca
         "HealthChoices plan (MCO) or show who is accepting new patients: call the office or check "
         "the plan's own directory to confirm.")
 
+MAX_RESULTS = 500
+
 mcp = FastMCP("pa-provider-directory")
 
 
@@ -105,6 +107,7 @@ def search_providers(
     or a provider name. name_match: exact, contains or phonetic. Returns up to max_results rows
     (name, specialty, phone, street_address, city, state, zip, county) and the total match count.
     """
+    max_results = max(1, min(max_results, MAX_RESULTS))   # each 100 rows is one request to the DHS site
     with httpx.Client(timeout=60, follow_redirects=True,
                       headers={"User-Agent": "Mozilla/5.0 (pa-provider-mcp)"}) as c:
         soup = BeautifulSoup(c.get(URL).text, "html.parser")
@@ -143,5 +146,21 @@ def search_providers(
             "results": rows[:max_results], "note": NOTE}
 
 
+def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser(prog="pa-provider-mcp", description=__doc__.splitlines()[0])
+    ap.add_argument("--transport", choices=["stdio", "http"], default="stdio",
+                    help="stdio (default) for local clients; http to serve Streamable HTTP at /mcp")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP bind address (use 0.0.0.0 in a container)")
+    ap.add_argument("--port", type=int, default=int(__import__("os").environ.get("PORT", 8000)))
+    args = ap.parse_args()
+    if args.transport == "http":
+        mcp.settings.host, mcp.settings.port = args.host, args.port
+        mcp.settings.stateless_http = True   # no per-client session state: fine behind a load balancer
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run()
+
+
 if __name__ == "__main__":
-    mcp.run()
+    main()
