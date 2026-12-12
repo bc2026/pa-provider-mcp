@@ -18,10 +18,28 @@ URL = "https://provider.directory.dhs.pa.gov/ProviderSearch.aspx"
 P = "ctl00$ContentPlaceHolder1$ctlSearchCriteria$"
 GRID = "ctl00$ContentPlaceHolder1$ctlSearchResultsGrid$dgvResults$ctl01$"
 NOTE = ("Listed = enrolled in PA Medical Assistance (Medicaid). The directory cannot filter by "
-        "HealthChoices plan (MCO) or show who is accepting new patients: call the office or check "
-        "the plan's own directory to confirm.")
+        "HealthChoices plan (MCO) or show who is accepting new patients. In HealthChoices, mental health "
+        "care (psychiatry included) is covered by the county's behavioral health plan (bh_mco), not the "
+        "physical health plan: confirm network status and new patients with that plan or the office.")
 
 MAX_RESULTS = 500
+
+# HealthChoices behavioral health MCO by county (per PA DHS).
+_BH_MCO_COUNTIES = {
+    "Community Behavioral Health (CBH)": "Philadelphia",
+    "Community Care Behavioral Health Organization (CCBHO)": (
+        "Adams, Allegheny, Berks, Blair, Bradford, Cameron, Carbon, Centre, Chester, Clarion, Clearfield, "
+        "Clinton, Columbia, Delaware, Elk, Erie, Forest, Greene, Huntingdon, Jefferson, Juniata, Lackawanna, "
+        "Luzerne, Lycoming, McKean, Mifflin, Montour, Monroe, Northumberland, Pike, Potter, Schuylkill, Snyder, "
+        "Sullivan, Susquehanna, Tioga, Union, Warren, Wayne, Wyoming, York"),
+    "Magellan Behavioral Health of Pennsylvania (MBH)": (
+        "Bedford, Bucks, Cambria, Lehigh, Montgomery, Northampton, Somerset"),
+    "PerformCare": "Cumberland, Dauphin, Franklin, Fulton, Lancaster, Lebanon, Perry",
+    "Carelon Health of PA, Inc.": (
+        "Armstrong, Beaver, Butler, Crawford, Fayette, Indiana, Lawrence, Mercer, Washington, Westmoreland, "
+        "Venango"),
+}
+BH_MCO = {c.strip().lower(): plan for plan, cs in _BH_MCO_COUNTIES.items() for c in cs.split(",")}
 
 mcp = FastMCP("pa-provider-directory")
 
@@ -81,6 +99,20 @@ def _total(soup: BeautifulSoup) -> int | None:
 
 
 @mcp.tool()
+def behavioral_health_plan(county: str) -> dict:
+    """Which HealthChoices behavioral health plan (BH-MCO) covers a Pennsylvania county.
+
+    PA Medicaid members get mental health and substance use care, psychiatry included, through this plan,
+    whatever their physical health plan is. Use it to know who to ask about a provider's network status.
+    """
+    key = county.strip().lower().removesuffix(" county").strip()
+    plan = BH_MCO.get(key)
+    if not plan:
+        raise ValueError(f"Unknown Pennsylvania county {county!r}.")
+    return {"county": county.strip().removesuffix(" County").title(), "bh_mco": plan}
+
+
+@mcp.tool()
 def list_options() -> dict:
     """List the specialties, counties and states the directory accepts."""
     with httpx.Client(timeout=30, follow_redirects=True) as c:
@@ -105,7 +137,8 @@ def search_providers(
 
     Give a specialty (default Psychiatry) plus at least one location field (zip_code, city or county),
     or a provider name. name_match: exact, contains or phonetic. Returns up to max_results rows
-    (name, specialty, phone, street_address, city, state, zip, county) and the total match count.
+    (name, specialty, phone, street_address, city, state, zip, county, and for PA counties bh_mco: the
+    behavioral health plan to ask about network status) and the total match count.
     """
     max_results = max(1, min(max_results, MAX_RESULTS))   # each 100 rows is one request to the DHS site
     with httpx.Client(timeout=60, follow_redirects=True,
@@ -137,6 +170,9 @@ def search_providers(
             if not page:
                 break
             rows += page
+    for r in rows:
+        if r.get("state") == "PA" and r.get("county", "").lower() in BH_MCO:
+            r["bh_mco"] = BH_MCO[r["county"].lower()]
     if not rows:
         err = soup.find(class_=lambda k: k and "error" in k.lower())
         return {"total": 0, "results": [], "message": err.get_text(" ", strip=True) if err else

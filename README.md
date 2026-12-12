@@ -12,14 +12,18 @@ Psychiatry is the default specialty.
 - **Can't:** filter by HealthChoices plan (MCO) or say who is accepting new patients. The DHS
   directory has no plan filter. Confirm with the office, or with your plan's own provider directory.
 - **Behavioral health is separate:** in PA HealthChoices, mental health care, psychiatry included, is
-  managed by a county behavioral health plan (BH-MCO), not by your physical health plan. To check a
-  psychiatrist's network, ask your county's BH-MCO; your Medicaid card or plan can tell you which.
+  managed by a county behavioral health plan (BH-MCO), not by your physical health plan. Every
+  Pennsylvania result has a `bh_mco` field naming the plan for that county; ask that plan whether a
+  provider is in network.
+- **BH-MCO portals aren't searched:** for example, CBH's member portal sits behind bot protection, so
+  this server tells you which plan to ask rather than querying it.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
 | `search_providers` | Search by `specialty` (default `Psychiatry`) plus a location (`zip_code`, `city` or `county`), or by provider name (`last_name`, `first_name`, `name_match`: exact / contains / phonetic). Follows result pages up to `max_results` (default 100). Returns the total match count and the rows. |
+| `behavioral_health_plan` | Which HealthChoices behavioral health plan (CBH, CCBHO, Magellan, PerformCare or Carelon) covers a county. |
 | `list_options` | Lists the specialties, counties and states the directory accepts. |
 
 Searches match the exact ZIP code only, so search neighbouring ZIPs or the whole county for wider coverage.
