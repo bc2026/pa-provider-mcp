@@ -57,6 +57,23 @@ CBH_TAXONOMIES = {   # REST filter name -> label in results
     "provider-gender": "gender", "race-ethnicity": "race_ethnicity",
 }
 _cbh_terms: dict[str, dict[int, str]] = {}
+_cbh_coords: dict[int, tuple[float, float]] = {}
+
+
+def _cbh_coords_for(c: httpx.Client) -> dict[int, tuple[float, float]]:
+    """post_id -> (lat, lng), from the map markers embedded in the directory page."""
+    if not _cbh_coords:
+        page = c.get("https://cbhphilly.org/members/provider-directory/").text
+        for m in re.finditer(r'"post_id":(\d+),.{0,80}?"coordinates":\{"lat":"(-?[\d.]+)","lng":"(-?[\d.]+)"', page):
+            _cbh_coords[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+    return _cbh_coords
+
+
+def _miles(a: tuple[float, float], b: tuple[float, float]) -> float:
+    from math import asin, cos, radians, sin, sqrt
+    la1, lo1, la2, lo2 = map(radians, (*a, *b))
+    h = sin((la2 - la1) / 2) ** 2 + cos(la1) * cos(la2) * sin((lo2 - lo1) / 2) ** 2
+    return 3958.8 * 2 * asin(sqrt(h))
 
 mcp = FastMCP("pa-provider-directory")
 
@@ -184,6 +201,9 @@ def cbh_search_providers(
     language: str = "",
     zip_codes: str = "",
     keyword: str = "",
+    near_lat: float | None = None,
+    near_lng: float | None = None,
+    radius_miles: float = 5.0,
     include_contact: bool = True,
     max_results: int = 25,
 ) -> dict:
@@ -194,7 +214,9 @@ def cbh_search_providers(
     Psychiatry, Licensed Clinical Social Workers (LCSW)); facility_type (e.g. "Mental Health Outpatient
     Clinics (MHOP)", where most psychiatry is delivered; pass specialty="" with it); accepting_new_patients;
     telehealth; serves ("Adults" or "Children/Adolescents"); language; zip_codes (comma-separated, matched
-    against the address); keyword (free text). Call cbh_filter_options for all values. include_contact
+    against the address); keyword (free text). near_lat/near_lng with radius_miles keeps providers within
+    that straight-line distance and sorts nearest first, adding miles; in the city a 20-minute drive is
+    roughly 4-5 straight-line miles. Call cbh_filter_options for all values. include_contact
     fetches each result's page for phone and website (one request per result).
     """
     max_results = max(1, min(max_results, 100))
@@ -211,6 +233,8 @@ def cbh_search_providers(
         if keyword:
             params["search"] = keyword
         zips = {z.strip()[:5] for z in zip_codes.split(",") if z.strip()}
+        here = (near_lat, near_lng) if near_lat is not None and near_lng is not None else None
+        coords = _cbh_coords_for(c) if here else {}
         rows, page = [], 1
         while True:
             r = c.get(CBH_API + "provider", params={**params, "page": page})
@@ -222,6 +246,12 @@ def cbh_search_providers(
                 if zips and not (z and z.group(1) in zips):
                     continue
                 row = {"name": html.unescape(p["title"]["rendered"]), "address": addr, "link": p["link"]}
+                if here:
+                    if p["id"] not in coords:
+                        continue
+                    row["miles"] = round(_miles(here, coords[p["id"]]), 1)
+                    if row["miles"] > radius_miles:
+                        continue
                 for tax, label in CBH_TAXONOMIES.items():
                     names = [_cbh_terms_for(c, tax).get(i, str(i)) for i in p.get(tax, [])]
                     if tax == "availability-option":
@@ -236,6 +266,8 @@ def cbh_search_providers(
             if page >= int(r.headers.get("X-WP-TotalPages", 1)):
                 break
             page += 1
+        if here:
+            rows.sort(key=lambda x: x["miles"])
         total, rows = len(rows), rows[:max_results]
         if include_contact and rows:
             with ThreadPoolExecutor(6) as ex:
