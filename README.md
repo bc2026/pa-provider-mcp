@@ -2,9 +2,17 @@
 
 An [MCP](https://modelcontextprotocol.io) server that searches the
 [Pennsylvania DHS Medical Assistance provider directory](https://provider.directory.dhs.pa.gov/ProviderSearch.aspx),
-and Philadelphia's behavioral health plan, [Community Behavioral Health (CBH)](https://cbhphilly.org/members/provider-directory/),
-so Claude and other MCP clients can find PA Medicaid providers by specialty and location, and for
-Philadelphia, in-network behavioral health providers taking new patients. Psychiatry is the default specialty.
+and the in-network directories of Pennsylvania's HealthChoices behavioral health plans (BH-MCOs), so Claude
+and other MCP clients can find PA Medicaid providers by specialty and location, and in-network psychiatrists
+and therapists for the member's county. Psychiatry is the default specialty.
+
+## BH-MCO coverage
+
+| Plan | Counties | Searched with | Source |
+| --- | --- | --- | --- |
+| Community Behavioral Health (CBH) | Philadelphia | `cbh_search_providers` | [CBH provider directory](https://cbhphilly.org/members/provider-directory/) (public WordPress API); shows who is accepting new patients |
+| Community Care Behavioral Health (CCBHO) | 41 counties | `ccbh_search_providers` | [CMS Provider Directory API](https://www.ccbh.com/for-developers) (FHIR Plan-Net bulk export), indexed locally and refreshed weekly |
+| Magellan, PerformCare, Carelon | 25 counties | not searchable | No public data source found: Magellan's and Carelon's CMS directory APIs aren't published openly, and PerformCare's directory is a HealthSparq web app. `behavioral_health_plan` returns each plan's directory link instead. |
 
 ## What it can and can't tell you
 
@@ -19,14 +27,17 @@ Philadelphia, in-network behavioral health providers taking new patients. Psychi
 - **Philadelphia's plan is searched directly:** the `cbh_*` tools query the public
   [CBH provider directory](https://cbhphilly.org/members/provider-directory/), whose providers are all
   in-network for Philadelphia Medicaid behavioral health. It also shows who is accepting new patients
-  and who offers telehealth. Other counties' BH-MCO directories aren't covered yet.
+  and who offers telehealth. CCBHO's 41 counties are searched through its public directory API; see
+  the coverage table above for the other plans.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
 | `search_providers` | Search by `specialty` (default `Psychiatry`) plus a location (`zip_code`, `city` or `county`), or by provider name (`last_name`, `first_name`, `name_match`: exact / contains / phonetic). Follows result pages up to `max_results` (default 100). Returns the total match count and the rows. |
-| `behavioral_health_plan` | Which HealthChoices behavioral health plan (CBH, CCBHO, Magellan, PerformCare or Carelon) covers a county. |
+| `behavioral_health_plan` | Which HealthChoices behavioral health plan (CBH, CCBHO, Magellan, PerformCare or Carelon) covers a county, which tool searches it, and its directory link (and member services number where known). |
+| `ccbh_search_providers` | Search CCBHO's in-network HealthChoices providers for a `county`. `provider_type`: `psychiatry` (psychiatrists, physicians, psychiatric nurse practitioners), `therapy`, `psychology` or `any`; plus `name`, `zip_codes`, and `near_lat`/`near_lng` with `radius_miles`. The first call downloads the directory (about 15 seconds to a minute); it's cached for a week. The API doesn't say who is accepting new patients. |
+| `ccbh_refresh_index` | Re-download CCBHO's directory now. |
 | `cbh_search_providers` | Search CBH's network (Philadelphia). Filters: `specialty` (default `Psychiatry`), `facility_type` (e.g. `Mental Health Outpatient Clinics (MHOP)`, where most psychiatry happens: pass `specialty=""`), `accepting_new_patients`, `telehealth`, `serves` (Adults or Children/Adolescents), `language`, `zip_codes` (comma-separated), `keyword`, and `near_lat`/`near_lng` with `radius_miles` to keep providers within a distance, nearest first. A 20-minute city drive is roughly 4-5 straight-line miles. Returns address, services, languages, accessibility, and (with `include_contact`) phone and website. A few CBH records have no ZIP or a wrong one, so a ZIP filter can miss them. |
 | `cbh_filter_options` | The values those filters accept. |
 | `list_options` | Lists the specialties, counties and states the directory accepts. |

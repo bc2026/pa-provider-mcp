@@ -10,8 +10,12 @@ enrolled with MA, not that they are in a given HealthChoices plan's network or t
 """
 from __future__ import annotations
 
+import gzip
 import html
+import json
+import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -143,7 +147,26 @@ def behavioral_health_plan(county: str) -> dict:
     plan = BH_MCO.get(key)
     if not plan:
         raise ValueError(f"Unknown Pennsylvania county {county!r}.")
-    return {"county": county.strip().removesuffix(" County").title(), "bh_mco": plan}
+    name = county.strip().removesuffix(" County").title()
+    return {"county": name, "bh_mco": plan, **BH_MCO_DIRECTORY[plan](name)}
+
+
+# How to find in-network providers for each BH-MCO. Only CBH and CCBHO have a public data source this
+# server can search; the others' directories are web apps without a public API.
+_MAGELLAN_PHONES = {"Bucks": "1-877-769-9784", "Cambria": "1-800-424-0485", "Lehigh": "1-866-238-2311",
+                    "Montgomery": "1-877-769-9782", "Northampton": "1-866-238-2312"}
+BH_MCO_DIRECTORY = {
+    "Community Behavioral Health (CBH)": lambda c: {
+        "search_with": "cbh_search_providers", "member_services": CBH_MEMBER_SERVICES,
+        "directory": "https://cbhphilly.org/members/provider-directory/"},
+    "Community Care Behavioral Health Organization (CCBHO)": lambda c: {
+        "search_with": "ccbh_search_providers", "directory": "https://members.ccbh.com/"},
+    "Magellan Behavioral Health of Pennsylvania (MBH)": lambda c: {
+        "search_with": None, "directory": "https://magellanofpa.com/provider-search",
+        **({"member_services": _MAGELLAN_PHONES[c]} if c in _MAGELLAN_PHONES else {})},
+    "PerformCare": lambda c: {"search_with": None, "directory": "https://pa.performcare.org/members/find-a-provider"},
+    "Carelon Health of PA, Inc.": lambda c: {"search_with": None, "directory": "https://pa.carelon.com/"},
+}
 
 
 def _http() -> httpx.Client:
@@ -276,6 +299,182 @@ def cbh_search_providers(
     return {"total": total, "returned": len(rows), "results": rows,
             "note": f"All results are in CBH's network. Directory data can lag: confirm with the provider, "
                     f"or CBH Member Services at {CBH_MEMBER_SERVICES} (24/7)."}
+
+
+# Community Care Behavioral Health Organization (CCBHO): public CMS Provider Directory API (Da Vinci
+# Plan-Net, FHIR bulk export), https://www.ccbh.com/for-developers. The export is ~160 MB, so it is
+# streamed once into a small local index and refreshed weekly.
+CCBH_FHIR = "https://www.ccbh.com/mcofhir-api"
+CCBH_INDEX_DAYS = 7
+CCBH_ROLE_GROUPS = {   # Plan-Net PractitionerRole code text -> group
+    "psychiatry": {"MD/DO", "Physician", "CRNP"},
+    "therapy": {"Licensed Professional Counselor", "Licensed Clinical Social Worker", "Licensed Social Worker",
+                "Licensed Associate Professional Counselor", "Licensed Marriage and Family Therapist",
+                "Licensed Associate Marriage and Family Therapist", "Therapist", "Mental Health/Substance Abuse"},
+    "psychology": {"Psychologist"},
+}
+_ccbh: dict | None = None
+
+
+def _cache_dir() -> "Path":
+    from pathlib import Path
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    d = Path(base) / "pa-provider-mcp"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _ccbh_stream(c: httpx.Client, rtype: str):
+    """Yield the resources of one type from the bulk export."""
+    r = c.get(f"{CCBH_FHIR}/$export", params={"_type": rtype})
+    r.raise_for_status()
+    status = r.headers.get("Content-Location")
+    for _ in range(60):
+        s = c.get(status)
+        if s.status_code == 200:
+            break
+        time.sleep(5)
+    s.raise_for_status()
+    for out in s.json().get("output", []):
+        with c.stream("GET", out["url"], timeout=600) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if line.strip():
+                    yield json.loads(line)
+
+
+def _ccbh_build() -> dict:
+    with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (pa-provider-mcp)"}) as c:
+        counties: dict[str, list[str]] = {}
+        for p in _ccbh_stream(c, "InsurancePlan"):
+            m = re.match(r"Health Choices (.+?) County$", p.get("name", ""))
+            if m:
+                counties[m.group(1).lower()] = [n["reference"].split("/")[1] for n in p.get("network", [])
+                                                if not n["reference"].split("/")[1].startswith("NWNP")]
+        hc_networks = {n for ns in counties.values() for n in ns}
+        locs = {}
+        for l in _ccbh_stream(c, "Location"):
+            a, pos = l.get("address") or {}, l.get("position") or {}
+            phone = next((t["value"] for t in l.get("telecom", []) if t.get("system") == "phone"), "")
+            locs[l["id"]] = [", ".join([*a.get("line", []), a.get("city", ""), f'{a.get("state", "")} {a.get("postalCode", "")}'.strip()]),
+                             (a.get("district") or "").lower(), (a.get("postalCode") or "")[:5],
+                             pos.get("latitude"), pos.get("longitude"), phone, l.get("name", "")]
+        roles = []
+        for r in _ccbh_stream(c, "PractitionerRole"):
+            nets = [e["valueReference"]["reference"].split("/")[1] for e in r.get("extension", [])
+                    if e["url"].endswith("network-reference")]
+            nets = [n for n in nets if n in hc_networks]
+            if not nets or r.get("active") is False:
+                continue
+            phone = next((t["value"] for t in r.get("telecom", []) if t.get("system") == "phone"), "")
+            roles.append([(r.get("practitioner") or {}).get("display", ""), (r.get("organization") or {}).get("display", ""),
+                          (r.get("code") or [{}])[0].get("text", ""), (r.get("specialty") or [{}])[0].get("text", ""),
+                          [x["reference"].split("/")[1] for x in r.get("location", [])], phone, nets])
+    used = {lid for r in roles for lid in r[4]}
+    return {"built": time.time(), "counties": counties, "locations": {k: v for k, v in locs.items() if k in used},
+            "roles": roles}
+
+
+def _ccbh_index(refresh: bool = False) -> dict:
+    global _ccbh
+    path = _cache_dir() / "ccbh-index.json.gz"
+    if not refresh and _ccbh and time.time() - _ccbh["built"] < CCBH_INDEX_DAYS * 86400:
+        return _ccbh
+    if not refresh and path.exists() and time.time() - path.stat().st_mtime < CCBH_INDEX_DAYS * 86400:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            _ccbh = json.load(f)
+        return _ccbh
+    _ccbh = _ccbh_build()
+    tmp = path.with_suffix(".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        json.dump(_ccbh, f)
+    tmp.replace(path)
+    return _ccbh
+
+
+def _fmt_phone(p: str) -> str:
+    d = re.sub(r"\D", "", p)[-10:]
+    return f"{d[:3]}-{d[3:6]}-{d[6:]}" if len(d) == 10 else p
+
+
+@mcp.tool()
+def ccbh_search_providers(
+    county: str,
+    provider_type: str = "psychiatry",
+    name: str = "",
+    zip_codes: str = "",
+    near_lat: float | None = None,
+    near_lng: float | None = None,
+    radius_miles: float = 10.0,
+    max_results: int = 25,
+) -> dict:
+    """Search Community Care Behavioral Health (CCBHO), the HealthChoices behavioral health plan for 41
+    Pennsylvania counties (see behavioral_health_plan). Returns practitioners in the county's in-network
+    HealthChoices network, from CCBHO's public CMS Provider Directory API.
+
+    county: the member's county (sets the network). provider_type: psychiatry (psychiatrists, physicians,
+    psychiatric nurse practitioners), therapy (LPC, LCSW, LSW, LMFT and clinic outpatient staff), psychology,
+    or any. name: part of a practitioner or practice name. zip_codes: comma-separated. near_lat/near_lng with
+    radius_miles: keep providers within that straight-line distance, nearest first.
+    The first call downloads CCBHO's directory (about a minute); it is cached for a week.
+    The API does not say who is accepting new patients: call the office or CCBHO member services.
+    """
+    key = county.strip().lower().removesuffix(" county").strip()
+    idx = _ccbh_index()
+    if key not in idx["counties"]:
+        raise ValueError(f"CCBHO has no HealthChoices network for {county!r}. "
+                         f"Its counties: {', '.join(sorted(c.title() for c in idx['counties']))}")
+    nets = set(idx["counties"][key])
+    group = provider_type.strip().lower()
+    if group not in (*CCBH_ROLE_GROUPS, "any"):
+        raise ValueError(f"provider_type must be one of {', '.join([*CCBH_ROLE_GROUPS, 'any'])}")
+    zips = {z.strip()[:5] for z in zip_codes.split(",") if z.strip()}
+    here = (near_lat, near_lng) if near_lat is not None and near_lng is not None else None
+    want = name.strip().lower()
+    rows, seen = [], set()
+    for pname, org, code, spec, lids, phone, rnets in idx["roles"]:
+        if not nets.intersection(rnets):
+            continue
+        if group != "any" and code not in CCBH_ROLE_GROUPS[group] and not (group == "psychiatry" and "Psychiatr" in spec):
+            continue
+        if want and want not in pname.lower() and want not in org.lower():
+            continue
+        for lid in lids:
+            loc = idx["locations"].get(lid)
+            if not loc:
+                continue
+            addr, lcounty, lzip, lat, lng, lphone, lname = loc
+            if zips and lzip not in zips:
+                continue
+            row = {"name": pname, "practice": org, "type": code, "specialty": spec, "address": addr,
+                   "county": lcounty.title(), "phone": _fmt_phone(phone or lphone)}
+            if here:
+                if lat is None or lng is None:
+                    continue
+                row["miles"] = round(_miles(here, (lat, lng)), 1)
+                if row["miles"] > radius_miles:
+                    continue
+            k = (pname, org, addr)
+            if k not in seen:
+                seen.add(k)
+                rows.append(row)
+    rows.sort(key=lambda r: (r.get("miles", 0), r["practice"], r["name"]))
+    max_results = max(1, min(max_results, 200))
+    out = {"total": len(rows), "returned": min(len(rows), max_results), "results": rows[:max_results],
+           "note": "In CCBHO's HealthChoices network for this county per its CMS Provider Directory API. "
+                   "It does not show who is accepting new patients: confirm with the office or CCBHO member services.",
+           "index_built": time.strftime("%Y-%m-%d", time.localtime(idx["built"]))}
+    plan = BH_MCO.get(key)
+    if plan and "CCBHO" not in plan:
+        out["warning"] = f"PA DHS lists {county.strip().title()} County's behavioral health plan as {plan}, not CCBHO."
+    return out
+
+
+@mcp.tool()
+def ccbh_refresh_index() -> dict:
+    """Re-download CCBHO's provider directory now instead of waiting for the weekly refresh."""
+    idx = _ccbh_index(refresh=True)
+    return {"roles": len(idx["roles"]), "locations": len(idx["locations"]), "counties": len(idx["counties"])}
 
 
 @mcp.tool()
