@@ -12,7 +12,8 @@ and therapists for the member's county. Psychiatry is the default specialty.
 | --- | --- | --- | --- |
 | Community Behavioral Health (CBH) | Philadelphia | `cbh_search_providers` | [CBH provider directory](https://cbhphilly.org/members/provider-directory/) (public WordPress API); shows who is accepting new patients |
 | Community Care Behavioral Health (CCBHO) | 41 counties | `ccbh_search_providers` | [CMS Provider Directory API](https://www.ccbh.com/for-developers) (FHIR Plan-Net bulk export), indexed locally and refreshed weekly |
-| Magellan, PerformCare, Carelon | 25 counties | not searchable | No public data source found: Magellan's and Carelon's CMS directory APIs aren't published openly, and PerformCare's directory is a HealthSparq web app. `behavioral_health_plan` returns each plan's directory link instead. |
+| PerformCare | Cumberland, Dauphin, Franklin, Fulton, Lancaster, Lebanon, Perry | `performcare_search_providers` | CMS Provider Directory API from AmeriHealth Caritas (FHIR Plan-Net, plan code 6100, the same HealthSparq data as PerformCare's own directory), indexed locally and refreshed weekly |
+| Magellan, Carelon | 18 counties | not searchable | No public data source found: their CMS directory APIs aren't published openly. `behavioral_health_plan` returns each plan's directory link instead. |
 
 ## What it can and can't tell you
 
@@ -38,6 +39,8 @@ and therapists for the member's county. Psychiatry is the default specialty.
 | `behavioral_health_plan` | Which HealthChoices behavioral health plan (CBH, CCBHO, Magellan, PerformCare or Carelon) covers a county, which tool searches it, and its directory link (and member services number where known). |
 | `ccbh_search_providers` | Search CCBHO's in-network HealthChoices providers for a `county`. `provider_type`: `psychiatry` (psychiatrists, physicians, psychiatric nurse practitioners), `therapy`, `psychology` or `any`; plus `name`, `zip_codes`, and `near_lat`/`near_lng` with `radius_miles`. The first call downloads the directory (about 15 seconds to a minute); it's cached for a week. The API doesn't say who is accepting new patients. |
 | `ccbh_refresh_index` | Re-download CCBHO's directory now. |
+| `performcare_search_providers` | Search PerformCare's in-network providers for a `county`. `provider_type`: `psychiatry`, `therapy`, `psychology`, `clinic` (mental health clinics, D&A programs, groups, facilities) or `any`; plus `name`, `specialty`, `language`, `zip_codes`, and `near_lat`/`near_lng` with `radius_miles`. First call downloads the directory (about a minute); cached for a week. No new-patient information. |
+| `performcare_refresh_index` | Re-download PerformCare's directory now. |
 | `cbh_search_providers` | Search CBH's network (Philadelphia). Filters: `specialty` (default `Psychiatry`), `facility_type` (e.g. `Mental Health Outpatient Clinics (MHOP)`, where most psychiatry happens: pass `specialty=""`), `accepting_new_patients`, `telehealth`, `serves` (Adults or Children/Adolescents), `language`, `zip_codes` (comma-separated), `keyword`, and `near_lat`/`near_lng` with `radius_miles` to keep providers within a distance, nearest first. A 20-minute city drive is roughly 4-5 straight-line miles. Returns address, services, languages, accessibility, and (with `include_contact`) phone and website. A few CBH records have no ZIP or a wrong one, so a ZIP filter can miss them. |
 | `cbh_filter_options` | The values those filters accept. |
 | `list_options` | Lists the specialties, counties and states the directory accepts. |

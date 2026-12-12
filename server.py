@@ -164,7 +164,8 @@ BH_MCO_DIRECTORY = {
     "Magellan Behavioral Health of Pennsylvania (MBH)": lambda c: {
         "search_with": None, "directory": "https://magellanofpa.com/provider-search",
         **({"member_services": _MAGELLAN_PHONES[c]} if c in _MAGELLAN_PHONES else {})},
-    "PerformCare": lambda c: {"search_with": None, "directory": "https://pa.performcare.org/members/find-a-provider"},
+    "PerformCare": lambda c: {"search_with": "performcare_search_providers",
+                              "directory": "https://pa.performcare.org/members/find-a-provider"},
     "Carelon Health of PA, Inc.": lambda c: {"search_with": None, "directory": "https://pa.carelon.com/"},
 }
 
@@ -475,6 +476,221 @@ def ccbh_refresh_index() -> dict:
     """Re-download CCBHO's provider directory now instead of waiting for the weekly refresh."""
     idx = _ccbh_index(refresh=True)
     return {"roles": len(idx["roles"]), "locations": len(idx["locations"]), "counties": len(idx["counties"])}
+
+
+# PerformCare (AmeriHealth Caritas): public CMS Provider Directory API, FHIR Plan-Net, plan code 6100.
+# The same HealthSparq data behind PerformCare's own directory. Small enough to download whole (~1 minute)
+# into a local index, refreshed weekly.
+PC_FHIR = "https://api-ext.amerihealthcaritas.com/6100/provider-api"
+PC_QUALS = {
+    "psychiatry": {"MD", "DO", "CRNP", "PMHNP", "PMHNP-BC", "NP", "FNP", "DNP", "APRN"},
+    "psychology": {"PSYD", "PHD", "CP", "PSY", "PSYG", "PSDY", "PSG"},
+    "therapy": {"LPC", "LCSW", "LSW", "SW", "MSW", "MFT", "LMFT", "MA", "MS", "PC", "MT", "MT-BC", "MTBC"},
+}
+PC_SPECIALTY_GROUP = {
+    "Psychiatry & Neurology": "psychiatry", "Psychiatric Nurse Practitioner": "psychiatry",
+    "Pediatric Psychiatry": "psychiatry", "Nurse Practitioner": "psychiatry", "Certified Nurse Practitioner": "psychiatry",
+    "Psychology": "psychology", "Neuropsychology": "psychology",
+    "Licensed Professional Counselor": "therapy", "Licensed Clinical Social Worker": "therapy",
+    "Social Worker": "therapy", "Marriage & Family Therapy": "therapy", "Music Therapy": "therapy",
+}
+_pc: dict | None = None
+
+
+def _pc_fetch(c: httpx.Client, rtype: str) -> list[dict]:
+    out, off = [], 0
+    while True:
+        j = c.get(f"{PC_FHIR}/{rtype}", params={"_count": 200, "_getpagesoffset": off}).json()
+        page = [e["resource"] for e in j.get("entry", [])]
+        out += page
+        if not page or not any(l.get("relation") == "next" for l in j.get("link", [])):
+            return out
+        off += len(page)
+
+
+def _pc_point(addr: dict) -> tuple[float, float] | tuple[None, None]:
+    # The API's Location.position has latitude and longitude swapped; the address text has them right.
+    m = re.search(r"latitude=(-?[\d.]+), longitude=(-?[\d.]+)", addr.get("text", ""))
+    return (float(m.group(1)), float(m.group(2))) if m else (None, None)
+
+
+def _pc_addr(addr: dict) -> tuple[str, str, str]:
+    line = re.sub(r"\b(\d+)(St|Nd|Rd|Th)\b", lambda m: m.group(1) + m.group(2).lower(),
+                  ", ".join(x for x in addr.get("line", []) if x).title())
+    city = (addr.get("city") or "").title()
+    return f"{line}, {city}, {addr.get('state', '')} {addr.get('postalCode', '')}".strip(), \
+        (addr.get("district") or "").lower(), (addr.get("postalCode") or "")[:5]
+
+
+def _pc_phone(telecom: list) -> str:
+    return _fmt_phone(next((t["value"] for t in telecom or [] if t.get("system") == "phone"), ""))
+
+
+def _pc_build() -> dict:
+    with httpx.Client(timeout=120, headers={"Accept": "application/fhir+json", "User-Agent": "Mozilla/5.0 (pa-provider-mcp)"}) as c:
+        plans = _pc_fetch(c, "InsurancePlan")
+        counties = {}
+        for p in plans:
+            nets = [n["reference"].split("/")[1] for n in p.get("network", [])]
+            for county in p.get("name", "").split("/"):
+                counties[county.strip().lower()] = nets
+        locs = {}
+        for l in _pc_fetch(c, "Location"):
+            a = l.get("address") or {}
+            addr, county, z = _pc_addr(a)
+            locs[l["id"]] = [addr, county, z, *_pc_point(a), _pc_phone(l.get("telecom")), l.get("name", "")]
+        pracs = {}
+        for p in _pc_fetch(c, "Practitioner"):
+            n = (p.get("name") or [{}])[0]
+            name = ", ".join(x.title() for x in [n.get("family", ""), " ".join(n.get("given", []))] if x) or n.get("text", "")
+            quals = [q["code"]["coding"][0]["code"] for q in p.get("qualification", []) if q.get("code", {}).get("coding")]
+            langs = [x["coding"][0].get("display", "") for x in p.get("communication", []) if x.get("coding")]
+            pracs[p["id"]] = [name, quals, langs, p.get("gender", ""), _pc_phone(p.get("telecom"))]
+        orgs = {o["id"]: o.get("name", "") for o in _pc_fetch(c, "Organization")}
+        people = []
+        for r in _pc_fetch(c, "PractitionerRole"):
+            pid = (r.get("practitioner") or {}).get("reference", "").split("/")[-1]
+            if pid not in pracs or r.get("active") is False:
+                continue
+            name, quals, langs, gender, pphone = pracs[pid]
+            specs = sorted({s.get("text") or s["coding"][0].get("display", "") for s in r.get("specialty", [])})
+            group = next((g for g, qs in PC_QUALS.items() if qs.intersection(q.upper() for q in quals)), None) \
+                or next((PC_SPECIALTY_GROUP[s] for s in specs if s in PC_SPECIALTY_GROUP), "other")
+            nets = [e["valueReference"]["reference"].split("/")[1] for e in r.get("extension", [])
+                    if e["url"].endswith("network-reference")]
+            people.append([name, "/".join(quals), [s for s in specs if s != "Psychiatry" or len(specs) == 1], group,
+                           langs, gender, [x["reference"].split("/")[1] for x in r.get("location", [])],
+                           _pc_phone(r.get("telecom")) or pphone, nets])
+        clinics = []
+        for a in _pc_fetch(c, "OrganizationAffiliation"):
+            if a.get("active") is False:
+                continue
+            oid = ((a.get("participatingOrganization") or a.get("organization") or {}).get("reference", "")).split("/")[-1]
+            specs = sorted({s.get("text") or s["coding"][0].get("display", "") for s in a.get("specialty", [])})
+            clinics.append([orgs.get(oid, ""), specs, [x["reference"].split("/")[1] for x in a.get("location", [])],
+                            [n["reference"].split("/")[1] for n in a.get("network", [])]])
+    return {"built": time.time(), "counties": counties, "locations": locs, "people": people, "clinics": clinics}
+
+
+def _pc_index(refresh: bool = False) -> dict:
+    global _pc
+    path = _cache_dir() / "performcare-index.json.gz"
+    if not refresh and _pc and time.time() - _pc["built"] < CCBH_INDEX_DAYS * 86400:
+        return _pc
+    if not refresh and path.exists() and time.time() - path.stat().st_mtime < CCBH_INDEX_DAYS * 86400:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            _pc = json.load(f)
+        return _pc
+    _pc = _pc_build()
+    tmp = path.with_suffix(".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        json.dump(_pc, f)
+    tmp.replace(path)
+    return _pc
+
+
+@mcp.tool()
+def performcare_search_providers(
+    county: str,
+    provider_type: str = "psychiatry",
+    name: str = "",
+    specialty: str = "",
+    language: str = "",
+    zip_codes: str = "",
+    near_lat: float | None = None,
+    near_lng: float | None = None,
+    radius_miles: float = 10.0,
+    max_results: int = 25,
+) -> dict:
+    """Search PerformCare, the HealthChoices behavioral health plan for Cumberland, Dauphin, Franklin, Fulton,
+    Lancaster, Lebanon and Perry counties. Returns in-network providers for the county, from PerformCare's
+    public CMS Provider Directory API (the data behind its own directory).
+
+    provider_type: psychiatry (psychiatrists and psychiatric nurse practitioners), therapy (LPC, LCSW, LMFT
+    and similar), psychology, clinic (mental health clinics, D&A programs, groups and other facilities), or
+    any. specialty: part of a specialty name (e.g. "Mental Health Clinic", "Pediatric Psychiatry").
+    language: e.g. Spanish. near_lat/near_lng with radius_miles: nearest first.
+    The first call downloads the directory (about a minute); it is cached for a week.
+    The API does not say who is accepting new patients: call the office or PerformCare member services.
+    """
+    key = county.strip().lower().removesuffix(" county").strip()
+    idx = _pc_index()
+    if key not in idx["counties"]:
+        raise ValueError(f"PerformCare has no network for {county!r}. Its counties: "
+                         f"{', '.join(sorted(c.title() for c in idx['counties']))}")
+    nets = set(idx["counties"][key])
+    group = provider_type.strip().lower()
+    if group not in ("psychiatry", "therapy", "psychology", "clinic", "any"):
+        raise ValueError("provider_type must be psychiatry, therapy, psychology, clinic or any")
+    zips = {z.strip()[:5] for z in zip_codes.split(",") if z.strip()}
+    here = (near_lat, near_lng) if near_lat is not None and near_lng is not None else None
+    want, spec_want, lang_want = name.strip().lower(), specialty.strip().lower(), language.strip().lower()
+
+    def place(lid: str) -> dict | None:
+        loc = idx["locations"].get(lid)
+        if not loc:
+            return None
+        addr, lcounty, lzip, lat, lng, lphone, lname = loc
+        if zips and lzip not in zips:
+            return None
+        row = {"address": addr, "county": lcounty.title(), "location_name": lname.title(), "_phone": lphone}
+        if here:
+            if lat is None:
+                return None
+            row["miles"] = round(_miles(here, (lat, lng)), 1)
+            if row["miles"] > radius_miles:
+                return None
+        return row
+
+    rows, seen = [], set()
+    if group != "clinic":
+        for pname, creds, specs, pgroup, langs, gender, lids, phone, rnets in idx["people"]:
+            if not nets.intersection(rnets) or (group != "any" and pgroup != group):
+                continue
+            if want and want not in pname.lower():
+                continue
+            if spec_want and not any(spec_want in s.lower() for s in specs):
+                continue
+            if lang_want and not any(lang_want in l.lower() for l in langs):
+                continue
+            for lid in lids:
+                p = place(lid)
+                if p and (pname, p["address"]) not in seen:
+                    seen.add((pname, p["address"]))
+                    rows.append({"name": pname, "credentials": creds, "type": pgroup, "specialties": specs,
+                                 "languages": langs, "phone": phone or p.pop("_phone"), **p})
+    if group in ("clinic", "any"):
+        for oname, specs, lids, rnets in idx["clinics"]:
+            if not nets.intersection(rnets) or (want and want not in oname.lower()):
+                continue
+            if spec_want and not any(spec_want in s.lower() for s in specs):
+                continue
+            for lid in lids:
+                p = place(lid)
+                if p and (oname, p["address"]) not in seen:
+                    seen.add((oname, p["address"]))
+                    rows.append({"name": oname.title(), "type": "clinic", "specialties": specs,
+                                 "phone": p.pop("_phone"), **p})
+    for r in rows:
+        r.pop("_phone", None)
+    rows.sort(key=lambda r: (r.get("miles", 0), r["name"]))
+    max_results = max(1, min(max_results, 200))
+    out = {"total": len(rows), "returned": min(len(rows), max_results), "results": rows[:max_results],
+           "note": "In PerformCare's network for this county per its CMS Provider Directory API. It does not "
+                   "show who is accepting new patients: confirm with the office or PerformCare member services.",
+           "index_built": time.strftime("%Y-%m-%d", time.localtime(idx["built"]))}
+    plan = BH_MCO.get(key)
+    if plan and plan != "PerformCare":
+        out["warning"] = f"PA DHS lists {county.strip().title()} County's behavioral health plan as {plan}, not PerformCare."
+    return out
+
+
+@mcp.tool()
+def performcare_refresh_index() -> dict:
+    """Re-download PerformCare's provider directory now instead of waiting for the weekly refresh."""
+    idx = _pc_index(refresh=True)
+    return {"people": len(idx["people"]), "clinics": len(idx["clinics"]), "locations": len(idx["locations"]),
+            "counties": sorted(idx["counties"])}
 
 
 @mcp.tool()
