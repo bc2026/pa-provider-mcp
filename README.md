@@ -1,4 +1,4 @@
-﻿# pa-provider-mcp
+# pa-provider-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that searches the
 [Pennsylvania DHS Medical Assistance provider directory](https://provider.directory.dhs.pa.gov/ProviderSearch.aspx),
